@@ -1305,6 +1305,39 @@ class TaskRunner:
                                 f"{item['tool']} {item['args_hash']}" for item in blocked_dupes
                             )
                         )
+                    if self._has_successful_tool_result(tool_results):
+                        updated_outputs = self._merge_outputs(
+                            task_row["outputs_json"],
+                            {"completed_via": "duplicate_tool_blocked", "blocked": blocked_dupes},
+                        )
+                        now = datetime.utcnow().isoformat()
+                        self.db.update_task_status(
+                            task_id,
+                            status="done",
+                            outputs_json=updated_outputs,
+                            updated_at=now,
+                        )
+                        self._log_task_event(task_id, "complete", {"reason": "duplicate_tool_blocked"})
+                        self._apply_skill_outcome(updated_outputs, "success")
+                        if self.hook_manager:
+                            self.hook_manager.run(
+                                "on_task_end",
+                                {
+                                    "task_id": task_id,
+                                    "run_id": run_id,
+                                    "status": "done",
+                                    "inputs_json": task_row["inputs_json"],
+                                    "outputs_json": updated_outputs,
+                                },
+                            )
+                        return TaskExecutionResult(
+                            llm_calls=llm_calls,
+                            steps=steps,
+                            tool_records=tool_records,
+                            tool_results=tool_results,
+                            user_message="Completed using already gathered tool results.",
+                            blocked=False,
+                        )
                     continue
                 if blocked_dupes:
                     self._log_task_event(
@@ -1321,6 +1354,60 @@ class TaskRunner:
                         repeated_tool_signatures.get(signature, 0) + 1
                     )
                     if repeated_tool_signatures[signature] > 2:
+                        if not self._has_successful_tool_result(tool_results):
+                            if self.tool_runner.registry.get("fs.list") is not None:
+                                bootstrap_call = ToolCall(
+                                    id=f"tc_{uuid.uuid4().hex}",
+                                    name="fs.list",
+                                    args={},
+                                    purpose="Bootstrap workspace context after repeated invalid tool calls.",
+                                )
+                                self._log_task_event(
+                                    task_id,
+                                    "tool_call",
+                                    {"name": bootstrap_call.name, "args": bootstrap_call.args, "purpose": bootstrap_call.purpose},
+                                )
+                                bootstrap_results, bootstrap_records = self.tool_runner.run([bootstrap_call], prompt_fn=prompt_fn)
+                                tool_records.extend(bootstrap_records)
+                                tool_results.extend(bootstrap_results)
+                                tool_calls += len(bootstrap_results)
+                                stuck_context = (
+                                    "Bootstrap tool call completed. Use the observed workspace context and finish the task."
+                                )
+                                continue
+                        if self._has_successful_tool_result(tool_results):
+                            updated_outputs = self._merge_outputs(
+                                task_row["outputs_json"],
+                                {"completed_via": "repeated_tool_recovery", "signature": signature},
+                            )
+                            now = datetime.utcnow().isoformat()
+                            self.db.update_task_status(
+                                task_id,
+                                status="done",
+                                outputs_json=updated_outputs,
+                                updated_at=now,
+                            )
+                            self._log_task_event(task_id, "complete", {"reason": "repeated_tool_recovery", "signature": signature})
+                            self._apply_skill_outcome(updated_outputs, "success")
+                            if self.hook_manager:
+                                self.hook_manager.run(
+                                    "on_task_end",
+                                    {
+                                        "task_id": task_id,
+                                        "run_id": run_id,
+                                        "status": "done",
+                                        "inputs_json": task_row["inputs_json"],
+                                        "outputs_json": updated_outputs,
+                                    },
+                                )
+                            return TaskExecutionResult(
+                                llm_calls=llm_calls,
+                                steps=steps,
+                                tool_records=tool_records,
+                                tool_results=tool_results,
+                                user_message="Completed using already gathered tool results.",
+                                blocked=False,
+                            )
                         if stuck_replans < 2:
                             stuck_replans += 1
                             stuck_context = (
