@@ -22,6 +22,21 @@ def resolve_main_repo_root(start: Path) -> Path | None:
     return None
 
 
+def prune_agent_worktrees(main_repo: Path) -> None:
+    """Remove stale git worktree metadata and orphaned worktree directories."""
+    if not shutil.which("git"):
+        return
+    subprocess.run(
+        ["git", "-C", str(main_repo), "worktree", "prune"],
+        capture_output=True,
+        text=True,
+    )
+    # Clean up any leftover directories that git no longer tracks.
+    worktrees_root = main_repo.parent / ".tali_worktrees_unused"
+    if worktrees_root.exists():
+        shutil.rmtree(worktrees_root, ignore_errors=True)
+
+
 def ensure_agent_worktree(paths: Paths, main_repo: Path) -> tuple[Path, WorktreeStatus]:
     code_dir = paths.code_dir
     if not shutil.which("git"):
@@ -35,6 +50,7 @@ def ensure_agent_worktree(paths: Paths, main_repo: Path) -> tuple[Path, Worktree
                 f"Code dir exists but is not a git worktree: {code_dir}",
             ),
         )
+    prune_agent_worktrees(main_repo)
     base_ref = _select_base_ref(main_repo)
     if not code_dir.exists():
         cmd = [
@@ -51,6 +67,13 @@ def ensure_agent_worktree(paths: Paths, main_repo: Path) -> tuple[Path, Worktree
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             message = (result.stderr or result.stdout or "git worktree add failed").strip()
+            # If a stale registration blocks creation, prune and retry once.
+            if "already registered" in message.lower() or "already exists" in message.lower():
+                prune_agent_worktrees(main_repo)
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                if result.returncode == 0:
+                    return code_dir, sync_agent_worktree(code_dir, base_ref)
+                message = (result.stderr or result.stdout or "git worktree add failed").strip()
             return code_dir, WorktreeStatus(False, False, message)
     return code_dir, sync_agent_worktree(code_dir, base_ref)
 
@@ -157,7 +180,13 @@ def remove_agent_worktree(paths: Paths, main_repo: Path) -> WorktreeStatus:
     )
     if result.returncode != 0:
         message = (result.stderr or result.stdout or "git worktree remove failed").strip()
+        # If removal failed because the worktree is already gone, prune and treat as success.
+        if "not a working tree" in message.lower() or "does not exist" in message.lower():
+            prune_agent_worktrees(main_repo)
+            if not code_dir.exists():
+                return WorktreeStatus(True, False, None)
         return WorktreeStatus(False, False, message)
+    prune_agent_worktrees(main_repo)
     return WorktreeStatus(True, False, None)
 
 

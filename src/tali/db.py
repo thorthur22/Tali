@@ -519,6 +519,17 @@ class Database:
             )
             return cursor.fetchall()
 
+    def fetch_skills_by_ids(self, skill_ids: list[str]) -> list[sqlite3.Row]:
+        if not skill_ids:
+            return []
+        placeholders = ",".join("?" for _ in skill_ids)
+        with self.connect() as connection:
+            cursor = connection.execute(
+                f"SELECT * FROM skills WHERE id IN ({placeholders})",
+                skill_ids,
+            )
+            return cursor.fetchall()
+
     def list_preferences(self) -> list[sqlite3.Row]:
         with self.connect() as connection:
             cursor = connection.execute(
@@ -773,6 +784,10 @@ class Database:
                 (name,),
             )
             return cursor.fetchone()
+
+    def delete_skill(self, skill_id: str) -> None:
+        with self.connect() as connection:
+            connection.execute("DELETE FROM skills WHERE id = ?", (skill_id,))
 
     def insert_staged_item(
         self,

@@ -662,6 +662,53 @@ def build_default_registry(paths: Paths, settings: ToolSettings) -> ToolRegistry
         summary = f"Tests {'PASSED' if passed else 'FAILED'} (exit {result.returncode})"
         return summary, output.strip()
 
+    def git_status(args: dict[str, Any]) -> tuple[str, str]:
+        result = subprocess.run(
+            ["git", "status", "--short"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=settings.max_tool_seconds,
+            cwd=str(fs_root),
+        )
+        output = (result.stdout + result.stderr).strip()
+        summary = "Git status clean" if not result.stdout.strip() else f"Git status: {len(result.stdout.splitlines())} changed paths"
+        return summary, output or "Working tree clean."
+
+    def git_diff(args: dict[str, Any]) -> tuple[str, str]:
+        command = ["git", "diff", "--stat"]
+        if "path" in args and args.get("path"):
+            path = _resolve_root(fs_root, args["path"])
+            command = ["git", "diff", "--", str(path)]
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=settings.max_tool_seconds,
+            cwd=str(fs_root),
+        )
+        output = (result.stdout + result.stderr).strip()
+        return "Git diff", output or "No diff."
+
+    def git_log(args: dict[str, Any]) -> tuple[str, str]:
+        limit = 10
+        if "limit" in args:
+            try:
+                limit = max(1, min(50, int(args["limit"])))
+            except (TypeError, ValueError):
+                limit = 10
+        result = subprocess.run(
+            ["git", "log", f"-{limit}", "--oneline", "--decorate"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=settings.max_tool_seconds,
+            cwd=str(fs_root),
+        )
+        output = (result.stdout + result.stderr).strip()
+        return "Git log", output or "No commits."
+
     def fs_diff(args: dict[str, Any]) -> tuple[str, str]:
         path = _resolve_root(fs_root, args["path"])
         other_path_str = args.get("other_path")
@@ -921,6 +968,23 @@ def build_default_registry(paths: Paths, settings: ToolSettings) -> ToolRegistry
             signature=_signature_default,
         )
     )
+    for git_tool_name, git_desc, git_handle in (
+        ("git.status", "Show git working tree status", git_status),
+        ("git.diff", "Show git diff (optionally for one path)", git_diff),
+        ("git.log", "Show recent git commits", git_log),
+    ):
+        registry.register(
+            ToolDefinition(
+                name=git_tool_name,
+                description=git_desc,
+                args_schema={},
+                risk_level="safe",
+                validate_args=lambda args: (True, None, [], None),
+                handle=git_handle,
+                signature=_signature_default,
+            )
+        )
+
     registry.register(
         ToolDefinition(
             name="fs.diff",

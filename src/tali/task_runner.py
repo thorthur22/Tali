@@ -16,6 +16,7 @@ from tali.a2a import A2AClient
 from tali.llm import LLMClient
 from tali.models import ProvenanceType
 from tali.memory_ingest import stage_tool_result_fact
+from tali.procedural_memory import find_replayable_skill, induce_skill_from_run, replay_skill
 from tali.retrieval import Retriever
 from tali.prompting import format_retrieval_context
 from tali.preferences import extract_preferences
@@ -240,6 +241,59 @@ class TaskRunner:
                         active_run = None
                 else:
                     self._resolve_blocked_task_response(active_run, user_input)
+
+        if active_run is None and not resume_intent:
+            replayable = find_replayable_skill(self.db, user_input)
+            if replayable is not None:
+                ok, replayed_results, replayed_records = replay_skill(
+                    self.tool_runner, replayable, prompt_fn
+                )
+                if ok:
+                    try:
+                        self.db.increment_skill_success(str(replayable["name"]))
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        self.db.increment_skill_failure(str(replayable["name"]))
+                    except Exception:
+                        pass
+                if ok:
+                    replay_run_id = str(uuid.uuid4())
+                    self.db.insert_run(
+                        run_id=replay_run_id,
+                        created_at=datetime.utcnow().isoformat(),
+                        status="active",
+                        user_prompt=user_input,
+                        current_task_id=None,
+                        last_error=None,
+                        origin=origin,
+                    )
+                    self.db.update_run_status(replay_run_id, status="done", current_task_id=None, last_error=None)
+                    replay_memory_context = memory_context
+                    cls = getattr(self, "_current_classification", None)
+                    resp_llm = self._select_response_llm(cls) if cls else self.responder_llm
+                    resp_temp = self._temperature_for_query(cls.query_type) if cls else None
+                    polished = self._generate_response(
+                        user_prompt=user_input,
+                        memory_context=replay_memory_context,
+                        working_memory_summary=working_memory.summary_for_prompt(),
+                        tool_results=replayed_results,
+                        run_summary=None,
+                        planner_message="Replayed a learned procedure successfully.",
+                        response_llm=resp_llm,
+                        temperature=resp_temp,
+                    )
+                    guarded = self.guardrails.enforce(polished, retrieval_context.bundle)
+                    return TaskRunnerResult(
+                        message=guarded.safe_output,
+                        tool_records=replayed_records,
+                        tool_results=replayed_results,
+                        run_id=replay_run_id,
+                        llm_calls=1,
+                        steps=0,
+                        tool_calls=len(replayed_results),
+                    )
 
         if active_run is None and self._should_use_responder_only(classification, user_input):
             response = self._generate_response(
@@ -668,7 +722,15 @@ class TaskRunner:
                 steps = json.loads(steps_raw)
             except json.JSONDecodeError:
                 steps = [steps_raw]
-            steps_text = ", ".join(step for step in steps if isinstance(step, str)) or "(no steps)"
+            rendered: list[str] = []
+            for step in steps:
+                if isinstance(step, str):
+                    rendered.append(step)
+                elif isinstance(step, dict):
+                    name = step.get("tool_name") or step.get("tool") or step.get("name")
+                    args = step.get("tool_args") or step.get("args") or {}
+                    rendered.append(f"{name} {json.dumps(args, sort_keys=True)}")
+            steps_text = ", ".join(rendered) or "(no steps)"
             lines.append(
                 f"- {row['name']} (trigger={row['trigger']}, success={row['success_count']}, "
                 f"failure={row['failure_count']}): {steps_text}"
@@ -2275,6 +2337,10 @@ class TaskRunner:
         # Run self-reflection before marking done so the reflection can reference the final task state.
         self._run_self_reflection(run_id, user_prompt, tasks_rows, memory_context, outcome="complete")
         self.db.update_run_status(run_id, status="done", current_task_id=None, last_error=None)
+        try:
+            induce_skill_from_run(self.db, run_id, user_prompt)
+        except Exception:
+            pass
         return review.user_message, 1, 1
 
     def _run_self_reflection(

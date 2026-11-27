@@ -54,7 +54,7 @@ class Retriever:
         episodes = self._episodes(user_input, vector_hits)
         reflections = self._reflections(user_input, vector_hits)
         preferences = self._preferences()
-        skills = self._skills(user_input)
+        skills = self._skills(user_input, vector_hits)
         return RetrievalContext(
             bundle=RetrievalBundle(
                 commitments=commitments,
@@ -197,11 +197,24 @@ class Retriever:
             for row in selected
         ]
 
-    def _skills(self, user_input: str) -> Iterable[str]:
-        rows = self.db.list_skills()
+    def _skills(self, user_input: str, vector_hits: list[VectorItem] | None = None) -> Iterable[str]:
+        vector_hits = vector_hits or []
+        skill_ids = [hit.item_id for hit in vector_hits if hit.item_type == "skill"]
+        rows = self.db.fetch_skills_by_ids(skill_ids) if skill_ids else []
+        if not rows:
+            rows = self.db.list_skills()
         lowered = user_input.lower()
-        matched = [row["name"] for row in rows if row["trigger"].lower() in lowered]
-        return matched
+        matched = []
+        for row in rows:
+            trigger = str(row["trigger"] or "").lower()
+            name = str(row["name"] or "")
+            if trigger and (trigger in lowered or any(token in lowered for token in trigger.split() if len(token) > 2)):
+                matched.append(row)
+        # Fall back to all skills when nothing matched, but prefer proven ones.
+        if not matched:
+            matched = list(rows)
+        matched.sort(key=lambda row: (int(row["success_count"] or 0) - int(row["failure_count"] or 0), int(row["success_count"] or 0)), reverse=True)
+        return [str(row["name"]) for row in matched[:10]]
 
     def _vector_hits(self, user_input: str) -> list[VectorItem]:
         if not self.vector_index:
@@ -224,6 +237,7 @@ class Retriever:
         facts_ids = [item.item_id for item in mapping_items if item.item_type == "fact"]
         episode_ids = [item.item_id for item in mapping_items if item.item_type == "episode"]
         reflection_ids = [item.item_id for item in mapping_items if item.item_type == "reflection"]
+        skill_ids = [item.item_id for item in mapping_items if item.item_type == "skill"]
         missing = False
         if facts_ids:
             found = {row["id"] for row in self.db.fetch_facts_by_ids(facts_ids)}
@@ -236,6 +250,10 @@ class Retriever:
         if reflection_ids:
             found = {row["id"] for row in self.db.fetch_reflections_by_ids(reflection_ids)}
             if len(found) < len(reflection_ids):
+                missing = True
+        if skill_ids:
+            found = {row["id"] for row in self.db.fetch_skills_by_ids(skill_ids)}
+            if len(found) < len(skill_ids):
                 missing = True
         if missing or self.vector_index.needs_rebuild:
             items: list[tuple[str, str, str]] = []
@@ -253,6 +271,16 @@ class Retriever:
                     ]
                 ).strip()
                 items.append(("reflection", str(row["id"]), text))
+            for row in self.db.list_skills():
+                skill_text = " ".join(
+                    [
+                        str(row["name"] or ""),
+                        str(row["trigger"] or ""),
+                        str(row["steps"] or ""),
+                    ]
+                ).strip()
+                if skill_text:
+                    items.append(("skill", str(row["id"]), skill_text))
             self.vector_index.rebuild_from_items(items)
 
 

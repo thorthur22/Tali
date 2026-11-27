@@ -50,6 +50,7 @@ class AgentSummary:
     git_files: list[str]
     unread_messages: int
     patch_count: int
+    skill_count: int
     service_running: bool
     service_pid: int | None
 
@@ -381,11 +382,13 @@ def _agent_summary(root: Path, name: str) -> AgentSummary:
     metrics = None
     unread = 0
     patch_count = 0
+    skill_count = 0
     try:
         db = _init_db(paths.db_path)
         run = db.fetch_active_run()
         unread = _count_unread(db)
         patch_count = _count_patches(db)
+        skill_count = len(db.list_skills())
     except (sqlite3.Error, OSError):
         run = None
     pid = _service_pid(root, name)
@@ -416,6 +419,7 @@ def _agent_summary(root: Path, name: str) -> AgentSummary:
         git_files=git_files[:30],
         unread_messages=unread,
         patch_count=patch_count,
+        skill_count=skill_count,
         service_running=service_running,
         service_pid=pid if service_running else None,
     )
@@ -440,6 +444,7 @@ def _collect_dashboard_data(root: Path) -> dict[str, Any]:
                 "git_changes": a.git_changes,
                 "unread_messages": a.unread_messages,
                 "patch_count": a.patch_count,
+                "skill_count": a.skill_count,
                 "service_running": a.service_running,
                 "service_pid": a.service_pid,
             }
@@ -485,6 +490,7 @@ def _collect_agent_data(root: Path, agent_name: str) -> dict[str, Any]:
         "git_files": a.git_files,
         "unread_messages": a.unread_messages,
         "patch_count": a.patch_count,
+        "skill_count": a.skill_count,
         "service_running": a.service_running,
         "service_pid": a.service_pid,
         "tasks": [
@@ -1254,6 +1260,7 @@ def _render_dashboard(root: Path, notice: str, detail: str) -> str:
             f"<div class='row'><span class='muted'>Service</span><span>{'running' if a.service_running else 'stopped'}</span></div>"
             f"<div class='row'><span class='muted'>Unread Inbox</span><span>{a.unread_messages}</span></div>"
             f"<div class='row'><span class='muted'>Patch Proposals</span><span>{a.patch_count}</span></div>"
+    f"<div class='row'><span class='muted'>Learned Skills</span><span>{a.skill_count}</span></div>"
             "</article>"
         )
     cards_html = "".join(cards) or "<p class='muted'>No agents yet. Create one from the Agents page.</p>"
@@ -1633,6 +1640,16 @@ def _render_agent_overview(root: Path, agent_name: str, notice: str, detail: str
     ) or "<tr><td colspan='3' class='muted'>No active tasks.</td></tr>"
 
     files = "".join(f"<li><code>{html.escape(f)}</code></li>" for f in data["git_files"]) or "<li class='muted'>No pending changes.</li>"
+    skills = db.list_skills()[:20]
+    skill_rows = "".join(
+        f"<tr><td>{html.escape(str(r['name']))}</td><td>{html.escape(str(r['trigger']))}</td><td>{int(r['success_count'])}</td><td>{int(r['failure_count'])}</td><td>{int(r['success_count']) - int(r['failure_count'])}</td></tr>"
+        for r in skills
+    ) or "<tr><td colspan='5' class='muted'>No learned skills yet.</td></tr>"
+    runs = db.list_runs(limit=8)
+    run_rows = "".join(
+        f"<tr><td>{html.escape(str(r['id'])[:8])}</td><td>{html.escape(str(r['status']))}</td><td>{html.escape(str(r['user_prompt'])[:70])}</td></tr>"
+        for r in runs
+    ) or "<tr><td colspan='3' class='muted'>No runs yet.</td></tr>"
     safe = _q(agent_name)
 
     body = f"""
@@ -1648,6 +1665,7 @@ def _render_agent_overview(root: Path, agent_name: str, notice: str, detail: str
     <div class='row'><span>LLM / Tools / Steps</span><span>{data['llm_calls'] or 0} / {data['tool_calls'] or 0} / {data['steps'] or 0}</span></div>
     <div class='row'><span>Unread Inbox</span><span>{data['unread_messages']}</span></div>
     <div class='row'><span>Patches</span><span>{data['patch_count']}</span></div>
+    <div class='row'><span>Learned Skills</span><span>{data.get('skill_count', 0)}</span></div>
   </section>
   <section class='panel'>
     <h2>Run Controls</h2>
@@ -1678,6 +1696,15 @@ def _render_agent_overview(root: Path, agent_name: str, notice: str, detail: str
     <div class='row'><span>Branch</span><strong id='git-branch'>{html.escape(str(data['git_branch']))}</strong></div>
     <div class='row'><span>Changed Files</span><strong id='git-count'>{data['git_changes']}</strong></div>
     <ul id='git-files'>{files}</ul>
+  </section>
+  <section class='panel'>
+    <h2>Self-Improvement</h2>
+    <div class='row'><span>Learned Skills</span><strong>{len(skills)}</strong></div>
+    <table><thead><tr><th>Name</th><th>Trigger</th><th>Success</th><th>Failure</th><th>Quality</th></tr></thead><tbody>{skill_rows}</tbody></table>
+  </section>
+  <section class='panel'>
+    <h2>Recent Runs</h2>
+    <table><thead><tr><th>Run</th><th>Status</th><th>Prompt</th></tr></thead><tbody>{run_rows}</tbody></table>
   </section>
 </div>
 <script>
@@ -2109,6 +2136,9 @@ class _UIHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

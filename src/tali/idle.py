@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import threading
 import time
 
@@ -172,6 +174,7 @@ class IdleScheduler:
                 sources=self.sources,
                 should_stop=lambda: self._interrupt_event.is_set() or self._stop_event.is_set(),
                 hook_manager=self.hook_manager,
+                task_runner=self.task_runner,
             )
             result = runner.run_cycle()
             if self.status_fn:
@@ -205,6 +208,7 @@ class IdleScheduler:
             return
         try:
             self._interrupt_event.clear()
+
             if self.status_fn:
                 self.status_fn("Autonomy: auto-continuing blocked run...")
             try:
@@ -217,6 +221,7 @@ class IdleScheduler:
                 if self.status_fn:
                     self.status_fn(f"Autonomy: auto-continue complete ({result.llm_calls} LLM calls).")
             except Exception as exc:
+
                 if self.status_fn:
                     self.status_fn(f"Autonomy: auto-continue failed: {exc}")
         finally:

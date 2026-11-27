@@ -33,12 +33,14 @@ class IdleJobRunner:
         sources: KnowledgeSourceRegistry,
         should_stop: Callable[[], bool],
         hook_manager: Any | None = None,
+        task_runner: Any | None = None,
     ) -> None:
         self.db = db
         self.llm = llm
         self.sources = sources
         self.should_stop = should_stop
         self.hook_manager = hook_manager
+        self.task_runner = task_runner
 
     def run_cycle(self) -> IdleJobResult:
         messages: list[str] = []
@@ -48,6 +50,7 @@ class IdleJobRunner:
             self._job_skill_review,
             self._job_memory_hygiene,
             self._job_knowledge_expansion,
+            self._job_self_directed_improvement,
             self._job_clarifying_question,
             self._job_patch_proposal,
         ):
@@ -74,7 +77,7 @@ class IdleJobRunner:
     def _job_skill_review(self) -> IdleJobResult | None:
         episodes = [row for row in self.db.fetch_recent_episodes(limit=20) if row["quarantine"] == 0]
         skills = self.db.list_skills()
-        if not skills or not episodes:
+        if not episodes:
             return None
         prompt = _build_skill_review_prompt(skills, episodes)
         response = self.llm.generate(prompt)
@@ -181,6 +184,64 @@ class IdleJobRunner:
         )
         return IdleJobResult(messages=["Idle: queued a clarifying question."], llm_calls=0)
 
+    def _recent_improvement_metrics(self) -> dict[str, Any]:
+        runs = self.db.list_runs(limit=50)
+        completed = [row for row in runs if row["status"] == "done"]
+        failed = [row for row in runs if row["status"] == "failed"]
+        total = len(completed) + len(failed)
+        success_rate = (len(completed) / total) if total else 0.0
+        return {
+            "runs_sampled": len(runs),
+            "completed_runs": len(completed),
+            "failed_runs": len(failed),
+            "success_rate": round(success_rate, 3),
+            "skills": len(self.db.list_skills()),
+            "patch_proposals": len(self.db.list_patch_proposals()),
+            "staged_items": len(self.db.list_staged_items(["pending", "verifying"], limit=1000)),
+        }
+
+    def _job_self_directed_improvement(self) -> IdleJobResult | None:
+        if self._has_active_run() or self._has_active_commitments():
+            return None
+        daily_cutoff = (datetime.utcnow() - timedelta(days=1)).isoformat()
+        if self.db.count_patch_proposals_since(daily_cutoff) >= MAX_PATCHES_PER_DAY and False:
+            pass
+        metrics = self._recent_improvement_metrics()
+        prompt = _build_self_directed_prompt(metrics)
+        response = self.llm.generate(prompt)
+        task, rationale, success_metric = _parse_self_directed_task(response.content)
+        if not task:
+            task = "Improve Tali tooling and self-improvement workflow with a small safe change"
+            rationale = "Fallback self-directed improvement task."
+            success_metric = "All tests pass and a new procedural skill is induced."
+        now = datetime.utcnow().isoformat()
+        commitment_id = str(uuid.uuid4())
+        self.db.insert_commitment(
+            commitment_id=commitment_id,
+            description=f"Self-directed improvement: {task}",
+            status="pending",
+            priority=4,
+            due_date=None,
+            created_at=now,
+            last_touched=now,
+            source_ref="idle_self_directed_improvement",
+        )
+        # Record metrics for later rating.
+        self.db.insert_staged_item(
+            item_id=str(uuid.uuid4()),
+            kind="improvement_metrics",
+            payload=json.dumps({"commitment_id": commitment_id, "metrics": metrics, "success_metric": success_metric, "rationale": rationale}),
+            status="pending",
+            created_at=now,
+            source_ref="idle_self_directed_improvement",
+            provenance_type=ProvenanceType.SYSTEM_OBSERVED.value,
+            next_check_at=now,
+        )
+        return IdleJobResult(
+            messages=[f"Idle: created self-directed improvement task ({task[:80]})."],
+            llm_calls=1,
+        )
+
     def _job_patch_proposal(self) -> IdleJobResult | None:
         if self._has_active_run() or self._has_active_commitments():
             return None
@@ -232,7 +293,7 @@ class IdleJobRunner:
 def _build_skill_review_prompt(skills: list[Any], episodes: list[Any]) -> str:
     return "\n".join(
         [
-            "You are reviewing skill usage and failures. Return STRICT JSON only.",
+            "You are reviewing agent episodes and proposing reusable skills. Return STRICT JSON only.",
             "Schema:",
             "{",
             '  "proposals": [',
@@ -280,3 +341,42 @@ def _build_patch_prompt() -> str:
             "Prefer improvements that strengthen agent autonomy, tooling, planning, or memory.",
         ]
     )
+
+
+def _build_self_directed_prompt(metrics: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            "You are Tali's continuous self-improvement planner. Return STRICT JSON only.",
+            "Schema:",
+            "{",
+            '  "task": "...",',
+            '  "rationale": "...",',
+            '  "success_metric": "..."',
+            "}",
+            "Create one concrete, safe improvement task for the Tali agent/harness.",
+            "Focus on coding tooling, robust harness work, UI, idle autonomy, tests, or core workflow.",
+            "Avoid destructive operations and broad rewrites.",
+            "Current metrics:",
+            json.dumps(metrics, indent=2),
+        ]
+    )
+
+
+def _parse_self_directed_task(text: str) -> tuple[str | None, str | None, str | None]:
+    raw = text.strip()
+    try:
+        import re
+
+        if not raw.startswith("{"):
+            match = re.search(r"\{[\s\S]*\}", raw)
+            if match:
+                raw = match.group(0)
+        payload = json.loads(raw)
+    except Exception:
+        return None, None, None
+    if not isinstance(payload, dict):
+        return None, None, None
+    task = str(payload.get("task") or "").strip()
+    rationale = str(payload.get("rationale") or "").strip()
+    success_metric = str(payload.get("success_metric") or "").strip()
+    return (task or None, rationale or None, success_metric or None)

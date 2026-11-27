@@ -13,14 +13,32 @@ class Snapshot:
     path: Path
 
 
-def create_snapshot(data_dir: Path) -> Snapshot:
+def prune_snapshots(data_dir: Path, keep: int = 10) -> None:
+    snapshots_dir = data_dir / "snapshots"
+    if not snapshots_dir.exists():
+        return
+    snapshots = sorted(
+        (path for path in snapshots_dir.iterdir() if path.is_dir()),
+        key=lambda path: path.name,
+    )
+    for path in snapshots[:-keep] if keep >= 0 else []:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def create_snapshot(data_dir: Path, keep: int = 10) -> Snapshot:
     snapshots_dir = data_dir / "snapshots"
     snapshots_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_id = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    snapshot_id = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
     snapshot_path = snapshots_dir / snapshot_id
     if snapshot_path.exists():
         shutil.rmtree(snapshot_path)
-    shutil.copytree(data_dir, snapshot_path, dirs_exist_ok=True, ignore=shutil.ignore_patterns("snapshots"))
+    shutil.copytree(
+        data_dir,
+        snapshot_path,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("snapshots", "code", "__pycache__", "*.pyc"),
+    )
+    prune_snapshots(data_dir, keep=keep)
     return Snapshot(id=snapshot_id, path=snapshot_path)
 
 
@@ -38,7 +56,7 @@ def list_snapshots(data_dir: Path) -> list[Snapshot]:
 def diff_snapshot(data_dir: Path, snapshot: Snapshot) -> str:
     diffs: list[str] = []
     for current_path in sorted(data_dir.rglob("*")):
-        if "snapshots" in current_path.parts or current_path.is_dir():
+        if "snapshots" in current_path.parts or "code" in current_path.parts or current_path.is_dir():
             continue
         relative = current_path.relative_to(data_dir)
         snapshot_path = snapshot.path / relative
@@ -66,7 +84,7 @@ def diff_snapshot(data_dir: Path, snapshot: Snapshot) -> str:
 
 def rollback_snapshot(data_dir: Path, snapshot: Snapshot) -> None:
     for path in data_dir.iterdir():
-        if path.name == "snapshots":
+        if path.name in {"snapshots", "code"}:
             continue
         if path.is_dir():
             shutil.rmtree(path)
