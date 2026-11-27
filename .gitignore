@@ -7,3 +7,4 @@ __pycache__/
 *.so
 /src/tali/hooks/__pycache__
 /tests
+/tests/__pycache__
